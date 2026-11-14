@@ -1,0 +1,128 @@
+-- 1. Справочник учителей
+CREATE TABLE teachers (
+    teacher_id SERIAL PRIMARY KEY,
+    first_name VARCHAR(255) NOT NULL,
+    last_name VARCHAR(255) NOT NULL,
+    middle_name VARCHAR(255),
+    phone VARCHAR(50) NOT NULL,
+    category VARCHAR(100) DEFAULT 'Без категории'
+);
+
+-- 2. Справочник учебных предметов
+CREATE TABLE subjects (
+    subject_id SERIAL PRIMARY KEY,
+    subject_name VARCHAR(255) NOT NULL UNIQUE
+);
+
+-- 3. Справочник учебных кабинетов
+CREATE TABLE classrooms (
+    classroom_id SERIAL PRIMARY KEY,
+    capacity INT NOT NULL DEFAULT 30 CHECK (capacity > 0),
+    equipment VARCHAR(255)
+);
+
+-- 4. Справочник классов
+CREATE TABLE classes (
+    class_id SERIAL PRIMARY KEY,
+    level INT NOT NULL CHECK (level BETWEEN 1 AND 11),
+    letter VARCHAR(10) NOT NULL,
+    homeroom_teacher_id INT REFERENCES teachers(teacher_id) ON DELETE SET NULL
+);
+
+-- 5. Таблица учащихся
+CREATE TABLE students (
+    student_id SERIAL PRIMARY KEY,
+    first_name VARCHAR(255) NOT NULL,
+    last_name VARCHAR(255) NOT NULL,
+    middle_name VARCHAR(255),
+    birth_date DATE NOT NULL CHECK (birth_date < CURRENT_DATE),
+    enrollment_date DATE NOT NULL DEFAULT CURRENT_DATE CHECK (enrollment_date >= birth_date),
+    class_id INT NOT NULL REFERENCES classes(class_id) ON DELETE RESTRICT
+);
+
+-- 6. Справочник родителей (законных представителей)
+CREATE TABLE parents (
+    parent_id SERIAL PRIMARY KEY,
+    fio VARCHAR(255) NOT NULL,
+    phone VARCHAR(50) NOT NULL,
+    email VARCHAR(100)
+);
+
+-- 7. Таблица родственных связей (многие-ко-многим)
+CREATE TABLE student_parents (
+    student_id INT NOT NULL REFERENCES students(student_id) ON DELETE CASCADE,
+    parent_id INT NOT NULL REFERENCES parents(parent_id) ON DELETE CASCADE,
+    relationship_type VARCHAR(50) NOT NULL,
+    PRIMARY KEY (student_id, parent_id)
+);
+
+-- 8. Учёт льготного питания
+CREATE TABLE canteen_benefits (
+    benefit_id SERIAL PRIMARY KEY,
+    student_id INT NOT NULL REFERENCES students(student_id) ON DELETE CASCADE,
+    benefit_category VARCHAR(100) NOT NULL,
+    is_free_lunch BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+-- 9. Учебная нагрузка (тарификация)
+CREATE TABLE teacher_load (
+    load_id SERIAL PRIMARY KEY,
+    teacher_id INT NOT NULL REFERENCES teachers(teacher_id) ON DELETE CASCADE,
+    subject_id INT NOT NULL REFERENCES subjects(subject_id) ON DELETE CASCADE,
+    class_id INT NOT NULL REFERENCES classes(class_id) ON DELETE CASCADE,
+    hours_per_week INT NOT NULL DEFAULT 1 CHECK (hours_per_week BETWEEN 1 AND 36)
+);
+
+-- 10. Основное расписание занятий
+CREATE TABLE schedule (
+    schedule_id SERIAL PRIMARY KEY,
+    class_id INT NOT NULL REFERENCES classes(class_id) ON DELETE CASCADE,
+    day_of_week INT NOT NULL CHECK (day_of_week BETWEEN 1 AND 6),
+    lesson_number INT NOT NULL CHECK (lesson_number BETWEEN 1 AND 8),
+    subject_id INT NOT NULL REFERENCES subjects(subject_id) ON DELETE CASCADE,
+    teacher_id INT NOT NULL REFERENCES teachers(teacher_id) ON DELETE CASCADE,
+    classroom_id INT NOT NULL REFERENCES classrooms(classroom_id) ON DELETE RESTRICT
+);
+
+-- 11. Журнал проведённых уроков
+CREATE TABLE lessons (
+    lesson_id SERIAL PRIMARY KEY,
+    schedule_id INT NOT NULL REFERENCES schedule(schedule_id) ON DELETE CASCADE,
+    lesson_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    topic VARCHAR(255),
+    homework VARCHAR(255)
+);
+
+-- 12. Учёт замен преподавателей
+CREATE TABLE teacher_substitutions (
+    substitution_id SERIAL PRIMARY KEY,
+    lesson_id INT NOT NULL REFERENCES lessons(lesson_id) ON DELETE CASCADE,
+    absent_teacher_id INT NOT NULL REFERENCES teachers(teacher_id) ON DELETE RESTRICT,
+    substitute_teacher_id INT NOT NULL REFERENCES teachers(teacher_id) ON DELETE RESTRICT
+);
+
+-- 13. Текущие оценки учащихся
+CREATE TABLE grades (
+    grade_id SERIAL PRIMARY KEY,
+    student_id INT NOT NULL REFERENCES students(student_id) ON DELETE CASCADE,
+    lesson_id INT NOT NULL REFERENCES lessons(lesson_id) ON DELETE CASCADE,
+    grade_value VARCHAR(10) NOT NULL,
+    work_type VARCHAR(100) NOT NULL DEFAULT 'Ответ на уроке'
+);
+
+-- 14. Учёт посещаемости
+CREATE TABLE attendance (
+    attendance_id SERIAL PRIMARY KEY,
+    student_id INT NOT NULL REFERENCES students(student_id) ON DELETE CASCADE,
+    lesson_id INT NOT NULL REFERENCES lessons(lesson_id) ON DELETE CASCADE,
+    status VARCHAR(10) NOT NULL DEFAULT 'П'
+);
+
+-- 15. Итоговые оценки за период
+CREATE TABLE term_grades (
+    term_grade_id SERIAL PRIMARY KEY,
+    student_id INT NOT NULL REFERENCES students(student_id) ON DELETE CASCADE,
+    subject_id INT NOT NULL REFERENCES subjects(subject_id) ON DELETE CASCADE,
+    period_name VARCHAR(50) NOT NULL,
+    final_grade INT NOT NULL CHECK (final_grade BETWEEN 2 AND 5)
+);
