@@ -1,0 +1,191 @@
+USE school_ais;
+
+-- ============================================================================
+-- 1. СОЗДАНИЕ ТАБЛИЦЫ И ЗАГРУЗКА ДАТАСЕТА (LOAD DATA)
+-- ============================================================================
+DROP TABLE IF EXISTS olympiad_analytics;
+
+CREATE TABLE olympiad_analytics (
+    record_id INT AUTO_INCREMENT PRIMARY KEY,
+    student_fio VARCHAR(255),
+    subject_raw VARCHAR(100),
+    score_raw VARCHAR(50),
+    exam_date_raw VARCHAR(50),
+    status_raw VARCHAR(100),
+    -- Поля, которые заполним после очистки и преобразования типов:
+    score_clean INT,
+    exam_date_clean DATE
+);
+
+-- Загрузка данных из CSV (укажите свой актуальный путь к файлу!)
+LOAD DATA INFILE 'C:/ProgramData/MySQL/MySQL Server 8.0/Uploads/olympiad_results.csv'
+INTO TABLE olympiad_analytics
+CHARACTER SET utf8mb4
+FIELDS TERMINATED BY ';'
+LINES TERMINATED BY '\r\n' -- Если в Linux/Mac, замените на '\n'
+IGNORE 1 ROWS
+(student_fio, subject_raw, score_raw, exam_date_raw, status_raw);
+
+-- Приводим пустые строки '' к настоящему NULL для корректной работы ISNULL / COALESCE
+UPDATE olympiad_analytics SET subject_raw = NULL WHERE TRIM(subject_raw) = '';
+UPDATE olympiad_analytics SET score_raw = NULL WHERE TRIM(score_raw) = '';
+
+
+-- ============================================================================
+-- 2. ПРОВЕРКА НА ПРОПУСКИ (ISNULL, COALESCE) И ОБНАРУЖЕНИЕ ДУБЛИКАТОВ
+-- ============================================================================
+
+-- 2.1. Поиск пропусков
+SELECT 
+    record_id,
+    student_fio,
+    ISNULL(subject_raw) AS is_subject_missing,
+    COALESCE(subject_raw, 'Не указан') AS subject_checked,
+    ISNULL(score_raw) AS is_score_missing,
+    COALESCE(score_raw, 'Нет балла') AS score_checked
+FROM olympiad_analytics
+WHERE ISNULL(subject_raw) = 1 OR ISNULL(score_raw) = 1;
+
+-- Заполняем пропуски дефолтными значениями перед дальнейшим анализом
+UPDATE olympiad_analytics 
+SET subject_raw = COALESCE(subject_raw, 'Информатика') -- восстанавливаем по дате 18.10.2026
+WHERE subject_raw IS NULL;
+
+-- 2.2. Обнаружение дубликатов
+SELECT 
+    student_fio, subject_raw, score_raw, exam_date_raw, COUNT(*) AS duplicates_count
+FROM olympiad_analytics
+GROUP BY student_fio, subject_raw, score_raw, exam_date_raw
+HAVING COUNT(*) > 1;
+
+-- Удаление дубликатов (оставляем запись с минимальным record_id)
+DELETE t1 FROM olympiad_analytics t1
+INNER JOIN olympiad_analytics t2 
+WHERE t1.record_id > t2.record_id 
+  AND t1.student_fio = t2.student_fio 
+  AND t1.subject_raw = t2.subject_raw 
+  AND t1.exam_date_raw = t2.exam_date_raw;
+
+
+-- ============================================================================
+-- 3. УНИФИКАЦИЯ СПРАВОЧНЫХ ДАННЫХ И ПРЕОБРАЗОВАНИЕ ТИПОВ (CONVERT, REPLACE, STR_TO_DATE)
+-- ============================================================================
+
+-- 3.1. Унификация справочников (приводим предметы и статусы к единому стандарту)
+UPDATE olympiad_analytics
+SET subject_raw = CASE 
+    WHEN LOWER(TRIM(subject_raw)) LIKE 'матем%' THEN 'Математика'
+    WHEN LOWER(TRIM(subject_raw)) LIKE 'физик%' THEN 'Физика'
+    WHEN LOWER(TRIM(subject_raw)) LIKE 'информ%' THEN 'Информатика'
+    ELSE subject_raw
+END;
+
+-- Использование REPLACE для унификации буквы 'ё' и регистра в статусах
+UPDATE olympiad_analytics
+SET status_raw = CONCAT(
+    UPPER(LEFT(REPLACE(TRIM(status_raw), 'е', 'ё'), 1)),
+    LOWER(SUBSTRING(REPLACE(TRIM(status_raw), 'е', 'ё'), 2))
+);
+-- Исправляем побочный эффект REPLACE на букву 'е' в словах 'Победитель' -> 'Побёдитёль'
+UPDATE olympiad_analytics
+SET status_raw = REPLACE(REPLACE(status_raw, 'Побёдитёль', 'Победитель'), 'Призер', 'Призёр');
+
+-- 3.2. Преобразование типов данных (STR_TO_DATE и CONVERT)
+UPDATE olympiad_analytics
+SET 
+    exam_date_clean = STR_TO_DATE(exam_date_raw, '%d.%m.%Y'),
+    score_clean = CONVERT(score_raw, SIGNED INTEGER);
+
+
+-- ============================================================================
+-- 4. ПРОВЕРКА НА НАЛИЧИЕ ВЫБРОСОВ (Шкала олимпиады: от 0 до 100 баллов)
+-- ============================================================================
+
+-- Выводим аномальные значения (выбросы)
+SELECT record_id, student_fio, subject_raw, score_clean
+FROM olympiad_analytics
+WHERE score_clean < 0 OR score_clean > 100;
+
+-- Исключаем выбросы (обнуляем аномальные баллы, чтобы они не искажали статистику)
+UPDATE olympiad_analytics
+SET score_clean = NULL
+WHERE score_clean < 0 OR score_clean > 100;
+
+
+-- ============================================================================
+-- 5. ВЫЧИСЛЕНИЕ ОПИСАТЕЛЬНЫХ СТАТИСТИК
+-- (Среднее, стандартное отклонение, мода, медиана, квартили Q1 и Q3)
+-- ============================================================================
+
+-- 5.1. Среднее, стандартное отклонение, минимум, максимум по предметам
+SELECT 
+    subject_raw AS subject_name,
+    COUNT(score_clean) AS valid_count,
+    ROUND(AVG(score_clean), 2) AS mean_score,
+    ROUND(STDDEV_SAMP(score_clean), 2) AS std_dev,
+    MIN(score_clean) AS min_score,
+    MAX(score_clean) AS max_score
+FROM olympiad_analytics
+WHERE score_clean IS NOT NULL
+GROUP BY subject_raw;
+
+-- 5.2. Мода (наиболее часто встречающийся балл)
+SELECT score_clean AS mode_score, COUNT(*) AS frequency
+FROM olympiad_analytics
+WHERE score_clean IS NOT NULL
+GROUP BY score_clean
+ORDER BY frequency DESC, score_clean DESC
+LIMIT 1;
+
+-- 5.3. Медиана и квартили (Q1 = 25%, Медиана = 50%, Q3 = 75%) через PERCENT_RANK
+WITH RankedScores AS (
+    SELECT 
+        score_clean,
+        PERCENT_RANK() OVER (ORDER BY score_clean) AS pct_rank
+    FROM olympiad_analytics
+    WHERE score_clean IS NOT NULL
+)
+SELECT 
+    MIN(CASE WHEN pct_rank >= 0.25 THEN score_clean END) AS Q1_quartile_25,
+    MIN(CASE WHEN pct_rank >= 0.50 THEN score_clean END) AS Median_50,
+    MIN(CASE WHEN pct_rank >= 0.75 THEN score_clean END) AS Q3_quartile_75
+FROM RankedScores;
+
+
+-- ============================================================================
+-- 6. ОКОННЫЕ ФУНКЦИИ: РАНЖИРОВАНИЕ, ГРУППЫ, СМЕЩЕНИЕ И СКОЛЬЗЯЩЕЕ СРЕДНЕЕ
+-- ============================================================================
+
+SELECT 
+    record_id,
+    student_fio,
+    subject_raw AS subject_name,
+    exam_date_clean,
+    score_clean,
+    
+    -- 1. Ранжирование учеников внутри каждого предмета (DENSE_RANK)
+    DENSE_RANK() OVER (
+        PARTITION BY subject_raw 
+        ORDER BY score_clean DESC
+    ) AS subject_rank,
+    
+    -- 2. Разбивка всех участников на 4 группы (квартильные группы) по баллам (NTILE)
+    NTILE(4) OVER (
+        ORDER BY score_clean DESC
+    ) AS performance_group,
+    
+    -- 3. Смещение: балл предыдущего участника в рейтинге предмета (LAG)
+    LAG(score_clean, 1, 0) OVER (
+        PARTITION BY subject_raw 
+        ORDER BY score_clean DESC
+    ) AS prev_student_score,
+    
+    -- 4. Фреймы (ROWS) и расчет скользящего среднего по 3 соседним записям
+    ROUND(AVG(score_clean) OVER (
+        ORDER BY exam_date_clean, record_id 
+        ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+    ), 2) AS moving_avg_3_rows
+
+FROM olympiad_analytics
+WHERE score_clean IS NOT NULL
+ORDER BY subject_raw, subject_rank;
