@@ -1,0 +1,286 @@
+USE school_ais;
+
+-- ============================================================================
+-- ПОДГОТОВКА: Вспомогательные таблицы и столбцы для работы процедур и триггеров
+-- ============================================================================
+
+-- 1. Таблица для записи описательной статистики по оценкам (требование задания)
+CREATE TABLE IF NOT EXISTS grades_statistics_log (
+    stat_id INT AUTO_INCREMENT PRIMARY KEY,
+    subject_id INT NOT NULL,
+    avg_grade DECIMAL(4,2),
+    sum_grades INT,
+    max_grade INT,
+    min_grade INT,
+    calculated_at DATETIME NOT NULL
+);
+
+-- 2. Добавляем счетчик учеников в таблицу классов (для демонстрации триггеров подсчета)
+ALTER TABLE classes ADD COLUMN student_count INT NOT NULL DEFAULT 0;
+UPDATE classes c 
+SET student_count = (SELECT COUNT(*) FROM students s WHERE s.class_id = c.class_id);
+
+-- 3. Таблица-архив для резервного копирования через курсор
+CREATE TABLE IF NOT EXISTS grades_backup (
+    backup_id INT AUTO_INCREMENT PRIMARY KEY,
+    grade_id INT,
+    student_id INT,
+    lesson_id INT,
+    grade_value VARCHAR(10),
+    work_type VARCHAR(100),
+    backup_date DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 4. Таблица логов для демонстрации второго курсора (анализ прогулов)
+CREATE TABLE IF NOT EXISTS truancy_warnings (
+    warning_id INT AUTO_INCREMENT PRIMARY KEY,
+    student_id INT,
+    student_name VARCHAR(255),
+    missed_lessons INT,
+    created_at DATE
+);
+
+
+-- ============================================================================
+-- 1. ХРАНИМЫЕ ПРОЦЕДУРЫ (PROCEDURE)
+-- ============================================================================
+DELIMITER //
+
+-- Процедура 1 (Обязательная): Расчет описательной статистики по предмету 
+-- и вставка новой строки с текущей датой в таблицу grades_statistics_log
+CREATE PROCEDURE sp_calc_subject_stats(IN p_subject_id INT)
+BEGIN
+    DECLARE v_avg DECIMAL(4,2);
+    DECLARE v_sum INT;
+    DECLARE v_max INT;
+    DECLARE v_min INT;
+
+    -- Вычисляем среднее, сумму, максимум и минимум по числовым оценкам предмета
+    SELECT 
+        AVG(CAST(g.grade_value AS UNSIGNED)),
+        SUM(CAST(g.grade_value AS UNSIGNED)),
+        MAX(CAST(g.grade_value AS UNSIGNED)),
+        MIN(CAST(g.grade_value AS UNSIGNED))
+    INTO v_avg, v_sum, v_max, v_min
+    FROM grades g
+    JOIN lessons l ON g.lesson_id = l.lesson_id
+    JOIN schedule s ON l.schedule_id = s.schedule_id
+    WHERE s.subject_id = p_subject_id
+      AND g.grade_value REGEXP '^[2-5]$';
+
+    -- Записываем результат с текущей датой/временем (NOW()) в новую таблицу
+    INSERT INTO grades_statistics_log (subject_id, avg_grade, sum_grades, max_grade, min_grade, calculated_at)
+    VALUES (p_subject_id, IFNULL(v_avg, 0), IFNULL(v_sum, 0), IFNULL(v_max, 0), IFNULL(v_min, 0), NOW());
+END //
+
+-- Процедура 2 (Дополнительная): Замена учителя на уроке с проверкой конфликта
+CREATE PROCEDURE sp_assign_substitution(
+    IN p_lesson_id INT,
+    IN p_absent_teacher_id INT,
+    IN p_sub_teacher_id INT
+)
+BEGIN
+    IF p_absent_teacher_id = p_sub_teacher_id THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Учитель не может заменять сам себя';
+    ELSE
+        INSERT INTO teacher_substitutions (lesson_id, absent_teacher_id, substitute_teacher_id)
+        VALUES (p_lesson_id, p_absent_teacher_id, p_sub_teacher_id);
+    END IF;
+END //
+
+DELIMITER ;
+
+
+-- ============================================================================
+-- 2. ПОЛЬЗОВАТЕЛЬСКИЕ ФУНКЦИИ (FUNCTION)
+-- ============================================================================
+DELIMITER //
+
+-- Функция 1 (Обязательная): Расчет количества оценок определенного номинала у ученика
+-- с записью результата в локальную переменную и возвратом
+CREATE FUNCTION fn_count_student_grades(p_student_id INT, p_grade_val VARCHAR(10))
+RETURNS INT
+DETERMINISTIC
+READS SQL DATA
+BEGIN
+    DECLARE v_total_count INT DEFAULT 0;
+
+    SELECT COUNT(*) INTO v_total_count
+    FROM grades
+    WHERE student_id = p_student_id 
+      AND grade_value = p_grade_val;
+
+    RETURN v_total_count;
+END //
+
+-- Функция 2 (Дополнительная): Расчет общей недельной нагрузки учителя (в часах)
+CREATE FUNCTION fn_teacher_total_hours(p_teacher_id INT)
+RETURNS INT
+DETERMINISTIC
+READS SQL DATA
+BEGIN
+    DECLARE v_hours INT DEFAULT 0;
+
+    SELECT IFNULL(SUM(hours_per_week), 0) INTO v_hours
+    FROM teacher_load
+    WHERE teacher_id = p_teacher_id;
+
+    RETURN v_hours;
+END //
+
+DELIMITER ;
+
+
+-- ============================================================================
+-- 3. ТРИГГЕРЫ (TRIGGER)
+-- ============================================================================
+DELIMITER //
+
+-- Триггер 1 (Обязательный): Автоматический подсчет (увеличение) количества 
+-- учеников в классе при добавлении новой записи в таблицу students
+CREATE TRIGGER trg_student_after_insert
+AFTER INSERT ON students
+FOR EACH ROW
+BEGIN
+    UPDATE classes
+    SET student_count = student_count + 1
+    WHERE class_id = NEW.class_id;
+END //
+
+-- Триггер 2 (Обязательный): Автоматический пересчет (уменьшение) количества 
+-- учеников в классе при удалении записи из таблицы students
+CREATE TRIGGER trg_student_after_delete
+AFTER DELETE ON students
+FOR EACH ROW
+BEGIN
+    UPDATE classes
+    SET student_count = student_count - 1
+    WHERE class_id = OLD.class_id;
+END //
+
+-- Триггер 3 (Дополнительный): Проверка корректности оценки перед вставкой
+CREATE TRIGGER trg_grade_before_insert
+BEFORE INSERT ON grades
+FOR EACH ROW
+BEGIN
+    IF NEW.grade_value NOT IN ('2', '3', '4', '5', 'Н/А') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Недопустимое значение оценки';
+    END IF;
+END //
+
+DELIMITER ;
+
+
+-- ============================================================================
+-- 4. КУРСОРЫ (DECLARE ... CURSOR)
+-- ============================================================================
+DELIMITER //
+
+-- Курсор 1 (Обязательный): Резервное копирование содержимого таблицы grades в grades_backup
+CREATE PROCEDURE sp_backup_grades_cursor()
+BEGIN
+    DECLARE done INT DEFAULT FALSE;
+    DECLARE v_grade_id INT;
+    DECLARE v_student_id INT;
+    DECLARE v_lesson_id INT;
+    DECLARE v_grade_value VARCHAR(10);
+    DECLARE v_work_type VARCHAR(100);
+
+    -- Объявляем курсор для чтения всех оценок
+    DECLARE cur_grades CURSOR FOR 
+        SELECT grade_id, student_id, lesson_id, grade_value, work_type FROM grades;
+    
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+
+    -- Очищаем таблицу бэкапа перед свежим копированием
+    TRUNCATE TABLE grades_backup;
+
+    OPEN cur_grades;
+
+    read_loop: LOOP
+        FETCH cur_grades INTO v_grade_id, v_student_id, v_lesson_id, v_grade_value, v_work_type;
+        IF done THEN
+            LEAVE read_loop;
+        END IF;
+
+        INSERT INTO grades_backup (grade_id, student_id, lesson_id, grade_value, work_type, backup_date)
+        VALUES (v_grade_id, v_student_id, v_lesson_id, v_grade_value, v_work_type, NOW());
+    END LOOP;
+
+    CLOSE cur_grades;
+END //
+
+-- Курсор 2 (Дополнительный): Обход учеников и формирование списка предупреждений за прогулы (статус 'Н')
+CREATE PROCEDURE sp_check_truancy_cursor()
+BEGIN
+    DECLARE done INT DEFAULT FALSE;
+    DECLARE v_stud_id INT;
+    DECLARE v_full_name VARCHAR(255);
+    DECLARE v_absences INT;
+
+    DECLARE cur_students CURSOR FOR 
+        SELECT student_id, CONCAT(last_name, ' ', first_name) FROM students;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;
+
+    TRUNCATE TABLE truancy_warnings;
+
+    OPEN cur_students;
+
+    check_loop: LOOP
+        FETCH cur_students INTO v_stud_id, v_full_name;
+        IF done THEN
+            LEAVE check_loop;
+        END IF;
+
+        SELECT COUNT(*) INTO v_absences 
+        FROM attendance 
+        WHERE student_id = v_stud_id AND status = 'Н';
+
+        IF v_absences > 0 THEN
+            INSERT INTO truancy_warnings (student_id, student_name, missed_lessons, created_at)
+            VALUES (v_stud_id, v_full_name, v_absences, CURRENT_DATE);
+        END IF;
+    END LOOP;
+
+    CLOSE cur_students;
+END //
+
+DELIMITER ;
+
+
+-- ============================================================================
+-- 5. ПРОВЕРКА РАБОТЫ ВСЕХ СОЗДАННЫХ ОБЪЕКТОВ
+-- ============================================================================
+
+-- Тест процедуры статистики (по предмету Математика, id = 1)
+CALL sp_calc_subject_stats(1);
+SELECT * FROM grades_statistics_log;
+
+-- Тест функций
+SELECT 
+    first_name, 
+    last_name, 
+    fn_count_student_grades(student_id, '5') AS count_of_fives 
+FROM students;
+
+SELECT 
+    last_name, 
+    fn_teacher_total_hours(teacher_id) AS weekly_hours 
+FROM teachers;
+
+-- Тест триггеров (добавляем и удаляем тестового ученика, смотрим на student_count в classes)
+INSERT INTO students (first_name, last_name, birth_date, class_id) 
+VALUES ('Тест', 'Учеников', '2011-01-01', 1);
+SELECT class_id, level, letter, student_count FROM classes WHERE class_id = 1;
+
+DELETE FROM students WHERE first_name = 'Тест' AND last_name = 'Учеников';
+SELECT class_id, level, letter, student_count FROM classes WHERE class_id = 1;
+
+-- Тест курсора резервного копирования
+CALL sp_backup_grades_cursor();
+SELECT * FROM grades_backup;
+
+-- Тест курсора проверки прогулов
+CALL sp_check_truancy_cursor();
+SELECT * FROM truancy_warnings;
